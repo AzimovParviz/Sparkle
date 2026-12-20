@@ -20,6 +20,35 @@
 - (void)_setDrawsTransparentBackground:(BOOL)drawsTransparentBackground;
 @end
 
+@class SUWKWebView;
+
+// Forward declarations so the subclass and wrapper know about each other
+@interface SUWKWebView ()
+- (void)performFindPanelAction:(id)sender;
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item;
+@end
+
+@interface SUInternalWKWebView : WKWebView
+@property (nonatomic, weak) SUWKWebView *parentWebViewWrapper;
+@end
+
+@implementation SUInternalWKWebView
+
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+- (void)performFindPanelAction:(id)sender {
+    [self.parentWebViewWrapper performFindPanelAction:sender];
+}
+
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    return [self.parentWebViewWrapper validateUserInterfaceItem:item];
+}
+
+@end
+
+
 @interface SUWKWebView () <WKNavigationDelegate, NSSearchFieldDelegate>
 - (void)performSearchAction:(id)sender;
 @end
@@ -28,12 +57,14 @@
 {
     NSView *_containerView;
     NSSearchField *_searchField;
-    WKWebView *_webView;
+    SUInternalWKWebView *_webView;
     NSScrollView *_scrollView;
     WKNavigation *_currentNavigation;
     NSArray<NSString *> *_customAllowedURLSchemes;
     WKFindConfiguration *_findConfiguration;
+
     void (^_completionHandler)(NSError * _Nullable);
+
     BOOL _drawsWebViewBackground;
     BOOL _allowsLoadingExternalReferences;
 }
@@ -76,6 +107,68 @@ static WKUserScript *makeUserScriptForExposingCurrentRelease(NSString *releaseSt
     return [[WKUserScript alloc] initWithSource:scriptSource injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES];
 }
 
+// This script wraps every match of the search string in a <mark> element styled with a
+// yellow background, and scrolls the first match into view. Highlights are replaced
+// on each new search, and cleared entirely when searching for the empty string.
+static NSString *makeSearchHighlightingScriptSource(void)
+{
+    return @"function sparkleClearHighlights() {"
+    @"  document.querySelectorAll('mark.sparkle-search-highlight').forEach(function(highlight) {"
+    @"    var parent = highlight.parentNode;"
+    @"    parent.replaceChild(new Text(highlight.textContent), highlight);"
+    @"    parent.normalize();"
+    @"  });"
+    @"}"
+    @"function sparkleSearchAndHighlight(text) {"
+    @"  sparkleClearHighlights();"
+    @"  if (text.length === 0) {"
+    @"    return;"
+    @"  }"
+    @"  var pattern = new RegExp(text.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'), 'gi');"
+    @"  var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);"
+    @"  var textNodes = [];"
+    @"  var node;"
+    @"  while ((node = walker.nextNode()) !== null) {"
+    @"    if (node.nodeValue && node.nodeValue.length > 0) {"
+    @"      textNodes.push(node);"
+    @"    }"
+    @"  }"
+    @"  var firstMatch = null;"
+    @"  textNodes.forEach(function(textNode) {"
+    @"    var source = textNode.nodeValue;"
+    @"    var parent = textNode.parentNode;"
+    @"    var fragment = document.createDocumentFragment();"
+    @"    var lastIndex = 0;"
+    @"    var match;"
+    @"    pattern.lastIndex = 0;"
+    @"    while ((match = pattern.exec(source)) !== null) {"
+    @"      if (match[0].length === 0) {"
+    @"        pattern.lastIndex++;"
+    @"        continue;"
+    @"      }"
+    @"      if (match.index > lastIndex) {"
+    @"        fragment.appendChild(new Text(source.slice(lastIndex, match.index)));"
+    @"      }"
+    @"      var mark = document.createElement('mark');"
+    @"      mark.className = 'sparkle-search-highlight';"
+    @"      mark.textContent = match[0];"
+    @"      fragment.appendChild(mark);"
+    @"      lastIndex = match.index + match[0].length;"
+    @"      if (firstMatch === null) {"
+    @"        firstMatch = mark;"
+    @"      }"
+    @"    }"
+    @"    if (lastIndex < source.length) {"
+    @"      fragment.appendChild(new Text(source.slice(lastIndex)));"
+    @"    }"
+    @"    parent.replaceChild(fragment, textNode);"
+    @"  });"
+    @"  if (firstMatch !== null) {"
+    @"    firstMatch.scrollIntoView({ behavior: 'instant', block: 'center' });"
+    @"  }"
+    @"}";
+}
+
 - (instancetype)initWithColorStyleSheetLocation:(NSURL *)colorStyleSheetLocation
                                       fontFamily:(NSString *)fontFamily
                                    fontPointSize:(int)fontPointSize
@@ -111,9 +204,11 @@ static WKUserScript *makeUserScriptForExposingCurrentRelease(NSString *releaseSt
 
         NSString *fontStyleContents = [NSString stringWithFormat:@"body { font-family: %@; font-size: %dpx; }", fontFamily, fontPointSize];
 
+        NSString *searchHighlightingStyleContents = @"mark.sparkle-search-highlight { background-color: yellow; }";
+
         NSString *finalStyleContents = (colorStyleContents == nil)
-            ? fontStyleContents
-            : [NSString stringWithFormat:@"%@ %@", fontStyleContents, colorStyleContents];
+            ? [NSString stringWithFormat:@"%@ %@", fontStyleContents, searchHighlightingStyleContents]
+            : [NSString stringWithFormat:@"%@ %@ %@", fontStyleContents, colorStyleContents, searchHighlightingStyleContents];
 
         // Note: we can still execute javascript via WKUserScript even if javascript is otherwise disabled from the web content
         // In fact, we must execute javascript to properly inject our default CSS style into the DOM
@@ -128,6 +223,11 @@ static WKUserScript *makeUserScriptForExposingCurrentRelease(NSString *releaseSt
         if (userScriptForExposingCurrentRelease != nil) {
             [userContentController addUserScript:userScriptForExposingCurrentRelease];
         }
+
+        WKUserScript *userScriptForSearching = [[WKUserScript alloc] initWithSource:makeSearchHighlightingScriptSource()
+                                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                                   forMainFrameOnly:YES];
+        [userContentController addUserScript:userScriptForSearching];
 
         configuration.userContentController = userContentController;
 
@@ -147,7 +247,11 @@ static WKUserScript *makeUserScriptForExposingCurrentRelease(NSString *releaseSt
         _searchField.sendsWholeSearchString = YES;
         _searchField.sendsSearchStringImmediately = NO;
 
-        _webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, initialFrame.size.width, initialFrame.size.height - searchBarHeight) configuration:configuration];
+        // Do not show the search field unless requested with the Find menu items and key equivalents (⌘F etc.)
+        _searchField.hidden = YES;
+
+        _webView = [[SUInternalWKWebView alloc] initWithFrame:NSMakeRect(0, 0, initialFrame.size.width, initialFrame.size.height - searchBarHeight) configuration:configuration];
+        _webView.parentWebViewWrapper = self;
         _webView.navigationDelegate = self;
         _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
@@ -171,6 +275,36 @@ static WKUserScript *makeUserScriptForExposingCurrentRelease(NSString *releaseSt
 - (NSView *)view
 {
     return _containerView;
+}
+
+- (void)performFindPanelAction:(id)sender
+{
+    NSTextFinderAction action = (NSTextFinderAction)[sender tag];
+
+    switch (action) {
+        case NSTextFinderActionShowFindInterface: {
+            if (_searchField.isHidden) {
+                _searchField.hidden = NO;
+                [_containerView.window makeFirstResponder:_searchField];
+            }
+            break;
+        }
+
+        case NSTextFinderActionNextMatch:
+        case NSTextFinderActionPreviousMatch: {
+            // Search was requested while the search field is not visible, still search
+            [self performSearchAction:sender];
+            break;
+        }
+    }
+}
+
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item
+{
+    if ([item action] == @selector(performFindPanelAction:)) {
+        return YES;
+    }
+    return NO;
 }
 
 - (void)performSearchAction:(id)sender
